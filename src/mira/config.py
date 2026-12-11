@@ -41,6 +41,40 @@ def _is_local_host(host: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
+class LLMFailoverConfig(BaseModel):
+    """Secondary LLM connection used while the primary one has exhausted its usage limit."""
+
+    provider: str = "openai"
+    api_style: str = "chat"
+    base_url: str = "https://api.anthropic.com/v1/"
+    api_key_env: str = "ANTHROPIC_API_KEY"
+    # Secondary model; unset reuses the primary's resolved model name.
+    model: str | None = None
+    # Primary model name -> secondary model name, checked before `model`.
+    model_map: dict[str, str] = Field(default_factory=dict)
+    fallback_model: str | None = None
+    # How long to stay on the secondary when the limit error names no reset time.
+    cooldown_minutes: float = Field(default=60, gt=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        return _validate_llm_base_url(v)
+
+
+def _validate_llm_base_url(v: str) -> str:
+    parsed = urlparse(v)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"llm.base_url must be an http(s) URL, got {v!r}")
+    if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
+        raise ValueError(
+            f"llm.base_url {v!r} uses plain http to a public host — use https "
+            "(http is allowed only for localhost, private IPs, and dotless "
+            "hostnames like docker-compose services)"
+        )
+    return v
+
+
 class LLMConfig(BaseModel):
     model: str = "anthropic/claude-sonnet-4-6"
     fallback_model: str | None = None
@@ -106,20 +140,13 @@ class LLMConfig(BaseModel):
     claude_timeout_seconds: int = Field(default=900, gt=0)
     # Pass Mira's JSON schema to `claude -p --json-schema` (validated output).
     claude_structured_output: bool = True
+    # Switch to this connection when the primary reports an exhausted usage limit.
+    failover: LLMFailoverConfig | None = None
 
     @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"llm.base_url must be an http(s) URL, got {v!r}")
-        if parsed.scheme == "http" and not _is_local_host(parsed.hostname):
-            raise ValueError(
-                f"llm.base_url {v!r} uses plain http to a public host — use https "
-                "(http is allowed only for localhost, private IPs, and dotless "
-                "hostnames like docker-compose services)"
-            )
-        return v
+        return _validate_llm_base_url(v)
 
 
 class FilterConfig(BaseModel):
@@ -476,6 +503,7 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "claude_oauth_token_env",
         "claude_timeout_seconds",
         "claude_structured_output",
+        "failover",
     }
 )
 

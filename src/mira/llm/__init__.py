@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from mira.config import LLMConfig
+from mira.config import LLMConfig, LLMFailoverConfig
 from mira.llm.base import LLMProviderProtocol
 
 
 def create_llm(config: LLMConfig) -> LLMProviderProtocol:
-    """Create the appropriate LLM provider based on config.provider.
+    """Create the configured provider, wrapped for usage-limit failover when set."""
+    if not isinstance(config.failover, LLMFailoverConfig):
+        return _create_provider(config)
+    from mira.llm.failover import FailoverLLM, failover_llm_config
 
-    Returns an instance satisfying LLMProviderProtocol.
-    """
+    primary = _create_provider(config.model_copy(update={"failover": None}))
+    secondary = _create_provider(failover_llm_config(config))
+    return FailoverLLM(primary, secondary, config)  # type: ignore[return-value]
+
+
+def _create_provider(config: LLMConfig) -> LLMProviderProtocol:
+    """Create the appropriate LLM provider based on config.provider."""
     if config.provider == "bedrock":
         from mira.llm.bedrock import BedrockProvider
 

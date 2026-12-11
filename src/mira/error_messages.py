@@ -154,6 +154,10 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="Claude Code returned malformed JSON: {error}: {excerpt}",
         safe="Claude Code returned malformed JSON",
     ),
+    "claude_usage_limit": ErrorMessage(
+        full="Claude Code usage limit reached (exit {exit_code}): {detail}",
+        safe="Claude usage limit reached",
+    ),
     "claude_exit_failed": ErrorMessage(
         full="Claude Code failed with exit {exit_code}: {detail}",
         safe="Claude Code failed",

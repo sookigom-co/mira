@@ -19,11 +19,12 @@ import shlex
 import tempfile
 from pathlib import Path
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
 from mira.llm.codex_cli import _SAFE_ENV_KEYS, CodexCLIProvider
+from mira.llm.failover import is_usage_limit_text
 from mira.llm.utils import json_error_context, lenient_json_loads
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,15 @@ _SYSTEM_PROMPT = (
     "You have no tools. Follow the instructions in the user message exactly and "
     "return only the requested final answer."
 )
+
+
+def _retriable(exc: BaseException) -> bool:
+    return isinstance(exc, LLMError) and exc.code != "claude_usage_limit"
+
+
+def _exit_error(returncode: int | None, detail: str) -> LLMError:
+    code = "claude_usage_limit" if is_usage_limit_text(detail) else "claude_exit_failed"
+    return LLMError(code, exit_code=returncode, detail=detail[-2000:])
 
 
 class ClaudeCLIProvider(CodexCLIProvider):
@@ -102,15 +112,10 @@ class ClaudeCLIProvider(CodexCLIProvider):
             payload = {}
 
         if not isinstance(payload, dict) or "result" not in payload:
-            detail = (stderr_text or stdout_text).strip()
-            raise LLMError("claude_exit_failed", exit_code=returncode, detail=detail[-2000:])
+            raise _exit_error(returncode, (stderr_text or stdout_text).strip())
 
         if payload.get("is_error") or returncode != 0:
-            raise LLMError(
-                "claude_exit_failed",
-                exit_code=returncode,
-                detail=str(payload.get("result", ""))[-2000:],
-            )
+            raise _exit_error(returncode, str(payload.get("result", "")))
 
         usage = payload.get("usage") or {}
         self._last_usage = (
@@ -136,7 +141,7 @@ class ClaudeCLIProvider(CodexCLIProvider):
     @retry(
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=5),
-        retry=retry_if_exception_type(LLMError),
+        retry=retry_if_exception(_retriable),
         reraise=True,
     )
     async def _run_codex(self, prompt: str, json_schema: dict | None = None) -> str:
