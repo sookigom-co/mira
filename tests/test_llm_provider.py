@@ -1245,9 +1245,9 @@ class TestResponseDiagnostics:
 
 
 class TestRejectedParamFallback:
-    """Anthropic's OpenAI-compatible endpoint refuses ``temperature`` and ``json_object``."""
+    """An endpoint that refuses ``temperature`` or ``json_object`` gets them stripped."""
 
-    _BASE = "https://api.anthropic.com/v1/"
+    _BASE = "https://llm.example.com/v1/"
     _TOOL = {"type": "function", "function": {"name": "submit_review", "parameters": {}}}
     _TEMP_400 = {
         "error": {
@@ -1340,3 +1340,55 @@ class TestRejectedParamFallback:
                 await provider.complete([{"role": "user", "content": "hi"}])
             assert len(cls.return_value.post.call_args_list) == 1
         assert provider._rejected_params == {}
+
+
+class TestAnthropicEndpointParams:
+    """api.anthropic.com refuses ``temperature`` for every current model, so never send it."""
+
+    def _client(self, responses):
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(side_effect=responses)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        return mock_client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-fable-5-2"])
+    async def test_first_request_omits_temperature_and_response_format(self, model):
+        provider = LLMProvider(LLMConfig(model=model, base_url="https://api.anthropic.com/v1/"))
+        ok = _mock_httpx_response(_make_response_json('{"ok": true}'))
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client([ok])
+            await provider.complete([{"role": "user", "content": "hi"}], temperature=0.7)
+            posts = cls.return_value.post.call_args_list
+
+        assert len(posts) == 1
+        body = posts[0].kwargs["json"]
+        assert "temperature" not in body
+        assert "response_format" not in body
+
+    @pytest.mark.asyncio
+    async def test_tool_call_omits_temperature(self):
+        provider = LLMProvider(
+            LLMConfig(model="claude-haiku-5-5", base_url="https://api.anthropic.com/v1/")
+        )
+        tool = {"type": "function", "function": {"name": "submit_review", "parameters": {}}}
+        ok = _mock_httpx_response(_make_tool_response_json('{"comments": []}'))
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client([ok])
+            await provider.complete_with_tools([{"role": "user", "content": "hi"}], tools=[tool])
+            posts = cls.return_value.post.call_args_list
+
+        assert len(posts) == 1
+        assert "temperature" not in posts[0].kwargs["json"]
+
+    @pytest.mark.asyncio
+    async def test_other_endpoints_still_send_temperature(self):
+        provider = LLMProvider(LLMConfig(model="gpt-4o", base_url="https://api.openai.com/v1/"))
+        ok = _mock_httpx_response(_make_response_json("hi"))
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client([ok])
+            await provider.complete([{"role": "user", "content": "hi"}], temperature=0.7)
+            body = cls.return_value.post.call_args_list[0].kwargs["json"]
+
+        assert body["temperature"] == 0.7

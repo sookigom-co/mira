@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from typing import ClassVar, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 import httpx
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
@@ -99,6 +100,19 @@ def _get_api_key(config: LLMConfig, profile: dict | None = None) -> str:
     return key
 
 
+# Fields api.anthropic.com's OpenAI-compatible endpoint refuses for every Claude model.
+_ANTHROPIC_REJECTED_PARAMS = frozenset({"temperature", "response_format"})
+
+
+def _endpoint_rejected_params(base_url: object) -> frozenset[str]:
+    if not isinstance(base_url, str):
+        return frozenset()
+    host = (urlparse(base_url).hostname or "").lower()
+    if host == "api.anthropic.com" or host.endswith(".anthropic.com"):
+        return _ANTHROPIC_REJECTED_PARAMS
+    return frozenset()
+
+
 def _strip_model_prefix(model: str, base_url: str) -> str:
     """Apply the endpoint's model-prefix policy from its provider profile.
 
@@ -182,6 +196,8 @@ class OpenAICompatibleProvider:
         self._no_reasoning: set[str] = set()
         # Request fields an endpoint refused with a 400, per model.
         self._rejected_params: dict[str, set[str]] = {}
+        # Fields the endpoint refuses for every model, so they are never sent.
+        self._endpoint_rejected_params = _endpoint_rejected_params(config.base_url)
         # Per-model output budget after an endpoint rejected the configured one.
         self._budget_caps: dict[str, int] = {}
 
@@ -379,7 +395,9 @@ class OpenAICompatibleProvider:
     _DROPPABLE_PARAMS: ClassVar[tuple[str, ...]] = ("temperature", "response_format")
 
     def _strip_rejected_params(self, body: dict) -> None:
-        """Remove fields this model's endpoint has already refused."""
+        """Remove fields this endpoint or model refuses."""
+        for name in self._endpoint_rejected_params:
+            body.pop(name, None)
         for name in self._rejected_params.get(str(body.get("model")), ()):
             body.pop(name, None)
 
