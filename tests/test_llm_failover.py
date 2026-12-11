@@ -64,6 +64,7 @@ def _pair(primary_error: BaseException | None):
     [
         "Claude AI usage limit reached|1765432100",
         "You've hit your limit · resets 3pm (Asia/Seoul)",
+        "Claude Code failed with exit 1: You've hit your weekly limit · resets Dec 13, 3pm (Asia/Seoul)",
         "5-hour limit reached ∙ resets 3am",
         "You're out of extra usage",
         'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
@@ -197,3 +198,75 @@ async def test_claude_cli_usage_limit_is_not_retried(tmp_path, monkeypatch):
         await provider.complete([{"role": "user", "content": "hi"}])
     assert info.value.code == "claude_usage_limit"
     assert (bindir / "calls").read_text() == "x"
+
+
+def _at(text: str) -> float:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.fromisoformat(text).replace(tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
+
+
+@pytest.mark.parametrize(
+    ("now", "text", "expected"),
+    [
+        (
+            "2026-12-11T14:16:36",
+            "You've hit your weekly limit · resets Dec 13, 3pm (Asia/Seoul)",
+            "2026-12-13T15:00:00",
+        ),
+        (
+            "2026-12-11T14:16:36",
+            "You've hit your limit · resets 3pm (Asia/Seoul)",
+            "2026-12-11T15:00:00",
+        ),
+        (
+            "2026-12-11T16:00:00",
+            "You've hit your limit · resets 3:30pm (Asia/Seoul)",
+            "2026-12-12T15:30:00",
+        ),
+        (
+            "2026-12-31T20:00:00",
+            "hit your weekly limit · resets Jan 2, 9am (Asia/Seoul)",
+            "2027-01-02T09:00:00",
+        ),
+    ],
+)
+def test_reset_clock_time_is_parsed(now, text, expected):
+    exc = LLMError("claude_usage_limit", exit_code=1, detail=text)
+    assert failover_mod._reset_time(exc, _at(now)) == _at(expected)
+
+
+def test_reset_clock_beyond_a_week_is_ignored():
+    exc = LLMError(
+        "claude_usage_limit", exit_code=1, detail="hit your limit · resets Mar 1, 3pm (Asia/Seoul)"
+    )
+    assert failover_mod._reset_time(exc, _at("2026-12-11T14:00:00")) is None
+
+
+async def test_weekly_limit_from_cli_switches_to_secondary():
+    detail = "You've hit your weekly limit · resets Dec 13, 3pm (Asia/Seoul)"
+    llm, primary, secondary = _pair(LLMError("claude_exit_failed", exit_code=1, detail=detail))
+    assert json.loads(await llm.complete([]))["from"] == "openai"
+    assert (primary.calls, secondary.calls) == (1, 1)
+
+
+def test_secret_in_api_key_env_is_replaced_and_not_logged(caplog):
+    secret = "sk-ant-xxx-NOT-A-REAL-KEY_abc-def"
+    config = failover_mod.failover_llm_config(_config(api_key_env=secret))
+    assert config.api_key_env == "ANTHROPIC_API_KEY"
+    assert secret not in caplog.text
+    assert "NAME of an environment variable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected"),
+    [
+        ("haiku", "claude-haiku-5-5"),
+        ("fable", "claude-fable-5-2"),
+        ("claude-fable-5-2", "claude-fable-5-2"),
+    ],
+)
+def test_claude_cli_aliases_map_to_api_model_ids(alias, expected):
+    config = LLMConfig.model_validate({"provider": "claude-cli", "model": alias, "failover": {}})
+    assert failover_mod.failover_llm_config(config).model == expected

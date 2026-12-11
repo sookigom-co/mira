@@ -6,8 +6,9 @@ import logging
 import os
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from mira.config import LLMConfig
 
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 _USAGE_LIMIT_RE = re.compile(
     r"usage limit"
-    r"|hit your limit"
+    r"|hit your (?:[\w-]+ )?limit"
     r"|\b(?:hour|daily|weekly|session|opus|sonnet) limit reached"
     r"|out of extra usage"
     r"|rate_limit_error"
@@ -26,7 +27,23 @@ _USAGE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 _RESET_EPOCH_RE = re.compile(r"limit reached\|(\d{9,11})", re.IGNORECASE)
+# "resets 3pm (Asia/Seoul)", "resets Dec 13, 3:30pm (Asia/Seoul)", "resets 3am".
+_RESET_CLOCK_RE = re.compile(
+    r"resets\s+(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 _MAX_RESET_WAIT_SECONDS = 7 * 24 * 3600
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DEFAULT_KEY_ENV = "ANTHROPIC_API_KEY"
+# Claude Code accepts these aliases; the API needs full model ids.
+_CLAUDE_ALIASES = {
+    "fable": "claude-fable-5-2",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+}
 
 # Primary connection key -> epoch seconds until which the primary is skipped.
 _primary_unavailable_until: dict[str, float] = {}
@@ -53,14 +70,65 @@ def is_usage_limit_error(exc: BaseException) -> bool:
     return any(is_usage_limit_text(text) for text in _error_texts(exc))
 
 
+def _clock_reset(match: re.Match[str], now: float) -> float | None:
+    month, day, hour, minute, ampm, zone = match.groups()
+    try:
+        tz = ZoneInfo(zone.strip()) if zone else datetime.now().astimezone().tzinfo
+    except (KeyError, ValueError):
+        tz = datetime.now().astimezone().tzinfo
+    current = datetime.fromtimestamp(now, tz)
+    hour24 = int(hour) % 12 + (12 if ampm.lower() == "pm" else 0)
+    try:
+        if month:
+            if month.lower() not in _MONTHS:
+                return None
+            candidate = current.replace(
+                month=_MONTHS.index(month.lower()) + 1,
+                day=int(day),
+                hour=hour24,
+                minute=int(minute or 0),
+                second=0,
+                microsecond=0,
+            )
+            if candidate.timestamp() <= now:
+                candidate = candidate.replace(year=candidate.year + 1)
+        else:
+            candidate = current.replace(
+                hour=hour24, minute=int(minute or 0), second=0, microsecond=0
+            )
+            if candidate.timestamp() <= now:
+                candidate += timedelta(days=1)
+    except ValueError:
+        return None
+    return candidate.timestamp()
+
+
 def _reset_time(exc: BaseException, now: float) -> float | None:
     for text in _error_texts(exc):
+        reset: float | None = None
         match = _RESET_EPOCH_RE.search(text)
         if match:
             reset = float(match.group(1))
-            if now < reset <= now + _MAX_RESET_WAIT_SECONDS:
-                return reset
+        else:
+            clock = _RESET_CLOCK_RE.search(text)
+            if clock:
+                reset = _clock_reset(clock, now)
+        if reset is not None and now < reset <= now + _MAX_RESET_WAIT_SECONDS:
+            return reset
     return None
+
+
+def _failover_key_env(name: str) -> str:
+    if name == "" or _ENV_NAME_RE.fullmatch(name):
+        return name
+    # Never echo the value: it is most likely the secret itself pasted in by mistake.
+    logger.error(
+        "llm.failover.api_key_env must be the NAME of an environment variable "
+        "(e.g. %s), not the key itself; ignoring it and reading %s instead",
+        _DEFAULT_KEY_ENV,
+        _DEFAULT_KEY_ENV,
+    )
+    return _DEFAULT_KEY_ENV
 
 
 def _connection_key(config: LLMConfig) -> str:
@@ -79,13 +147,17 @@ def failover_llm_config(config: LLMConfig) -> LLMConfig:
     """The secondary connection's config, inheriting every unset field from the primary."""
     failover = config.failover
     assert failover is not None
-    model = failover.model_map.get(config.model) or failover.model or config.model
+    model = (
+        failover.model_map.get(config.model)
+        or failover.model
+        or _CLAUDE_ALIASES.get(config.model.lower(), config.model)
+    )
     return config.model_copy(
         update={
             "provider": failover.provider,
             "api_style": failover.api_style,
             "base_url": failover.base_url,
-            "api_key_env": failover.api_key_env,
+            "api_key_env": _failover_key_env(failover.api_key_env),
             "model": model,
             "fallback_model": failover.fallback_model,
             "failover": None,
