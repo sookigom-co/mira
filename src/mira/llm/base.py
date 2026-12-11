@@ -180,6 +180,8 @@ class OpenAICompatibleProvider:
         self.total_cache_write_tokens = 0
         self._no_forced_tool_choice: set[str] = set()
         self._no_reasoning: set[str] = set()
+        # Request fields an endpoint refused with a 400, per model.
+        self._rejected_params: dict[str, set[str]] = {}
         # Per-model output budget after an endpoint rejected the configured one.
         self._budget_caps: dict[str, int] = {}
 
@@ -373,6 +375,29 @@ class OpenAICompatibleProvider:
         self._remove_reasoning(body)
         self._no_reasoning.add(api_model)
         self._apply_reasoning_off(body, protocol)
+
+    _DROPPABLE_PARAMS: ClassVar[tuple[str, ...]] = ("temperature", "response_format")
+
+    def _strip_rejected_params(self, body: dict) -> None:
+        """Remove fields this model's endpoint has already refused."""
+        for name in self._rejected_params.get(str(body.get("model")), ()):
+            body.pop(name, None)
+
+    def _drop_rejected_params(self, body: dict, error_text: str) -> bool:
+        """After a 400 naming an optional field, strip it in place and remember.
+
+        Returns True when the body was changed and the request should be sent again.
+        """
+        text = error_text.lower()
+        model = str(body.get("model"))
+        dropped = [name for name in self._DROPPABLE_PARAMS if name in body and name in text]
+        if not dropped:
+            return False
+        for name in dropped:
+            body.pop(name, None)
+            self._rejected_params.setdefault(model, set()).add(name)
+        logger.info("Model %s rejected %s; retrying without it", model, ", ".join(dropped))
+        return True
 
     def _apply_reasoning(self, body: dict, protocol: str = "chat") -> None:
         """Add the provider's documented reasoning toggle and effort field.

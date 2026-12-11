@@ -1242,3 +1242,101 @@ class TestResponseDiagnostics:
         log = "\n".join(r.getMessage() for r in caplog.records)
         assert "transport error" in log
         assert "ReadError" in log
+
+
+class TestRejectedParamFallback:
+    """Anthropic's OpenAI-compatible endpoint refuses ``temperature`` and ``json_object``."""
+
+    _BASE = "https://api.anthropic.com/v1/"
+    _TOOL = {"type": "function", "function": {"name": "submit_review", "parameters": {}}}
+    _TEMP_400 = {
+        "error": {
+            "code": "invalid_request_error",
+            "message": "`temperature` is deprecated for this model.",
+            "type": "invalid_request_error",
+        }
+    }
+    _FORMAT_400 = {
+        "error": {
+            "code": "invalid_request_error",
+            "message": "response_format.type: Input should be 'json_schema'",
+            "type": "invalid_request_error",
+        }
+    }
+
+    def _client(self, responses):
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(side_effect=responses)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        return mock_client
+
+    def _provider(self):
+        return LLMProvider(LLMConfig(model="claude-fable-5-2", base_url=self._BASE))
+
+    @pytest.mark.asyncio
+    async def test_complete_drops_temperature_then_response_format(self):
+        provider = self._provider()
+        responses = [
+            _mock_httpx_response(self._TEMP_400, status_code=400),
+            _mock_httpx_response(self._FORMAT_400, status_code=400),
+            _mock_httpx_response(_make_response_json('{"ok": true}')),
+        ]
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client(responses)
+            result = await provider.complete([{"role": "user", "content": "hi"}])
+            posts = cls.return_value.post.call_args_list
+
+        assert result == '{"ok": true}'
+        assert len(posts) == 3
+        final = posts[-1].kwargs["json"]
+        assert "temperature" not in final
+        assert "response_format" not in final
+        assert provider._rejected_params["claude-fable-5-2"] == {"temperature", "response_format"}
+
+    @pytest.mark.asyncio
+    async def test_remembered_rejections_are_not_sent_again(self):
+        provider = self._provider()
+        provider._rejected_params["claude-fable-5-2"] = {"temperature", "response_format"}
+        ok = _mock_httpx_response(_make_response_json('{"ok": true}'))
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client([ok])
+            await provider.complete([{"role": "user", "content": "hi"}], temperature=0.7)
+            posts = cls.return_value.post.call_args_list
+
+        assert len(posts) == 1
+        body = posts[0].kwargs["json"]
+        assert "temperature" not in body
+        assert "response_format" not in body
+
+    @pytest.mark.asyncio
+    async def test_tool_call_drops_temperature(self):
+        provider = self._provider()
+        provider._no_forced_tool_choice.add("claude-fable-5-2")
+        responses = [
+            _mock_httpx_response(self._TEMP_400, status_code=400),
+            _mock_httpx_response(_make_tool_response_json('{"comments": []}')),
+        ]
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client(responses)
+            result = await provider.complete_with_tools(
+                [{"role": "user", "content": "hi"}], tools=[self._TOOL]
+            )
+            posts = cls.return_value.post.call_args_list
+
+        assert result == '{"comments": []}'
+        assert len(posts) == 2
+        assert "temperature" not in posts[-1].kwargs["json"]
+
+    @pytest.mark.asyncio
+    async def test_unrelated_400_is_not_retried(self):
+        provider = self._provider()
+        bad = _mock_httpx_response(
+            {"error": {"message": "messages: field required"}}, status_code=400
+        )
+        with patch("mira.llm.provider.httpx.AsyncClient") as cls:
+            cls.return_value = self._client([bad])
+            with pytest.raises(LLMError):
+                await provider.complete([{"role": "user", "content": "hi"}])
+            assert len(cls.return_value.post.call_args_list) == 1
+        assert provider._rejected_params == {}
